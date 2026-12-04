@@ -1,9 +1,8 @@
 #!/usr/bin/python3
-"""OwnTracks /loc WSGI endpoint — accepts POST, stores to SQLite."""
+"""OwnTracks /loc WSGI endpoint — accepts POST, stores to PostgreSQL/PostGIS."""
 
 import json
 import os
-import sqlite3
 import sys
 import time
 import urllib.request
@@ -12,13 +11,8 @@ _WSGI_DIR = os.path.dirname(os.path.abspath(__file__))
 if _WSGI_DIR not in sys.path:
     sys.path.insert(0, _WSGI_DIR)
 
-try:
-    import owntracks_pg as _pg
-except Exception as _pg_import_err:
-    print(f'owntracks_loc: failed to import owntracks_pg: {_pg_import_err}', file=sys.stderr)
-    _pg = None
+import owntracks_pg as _pg
 
-DB_PATH     = '/var/lib/owntracks/locations.db'
 NOTES_URL   = 'http://127.0.0.1:8020/loc'
 CONFIG_PATH = '/etc/owntracks/config.json'
 MAX_BODY    = 16384
@@ -36,23 +30,6 @@ def _uuid_to_who(topic):
     except Exception:
         pass
     return None
-
-
-def _init_db(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS locations (
-            id          INTEGER PRIMARY KEY,
-            received_at INTEGER NOT NULL,
-            topic       TEXT,
-            tst         INTEGER,
-            lat         REAL NOT NULL,
-            lon         REAL NOT NULL,
-            acc         REAL,
-            batt        INTEGER,
-            raw_json    TEXT NOT NULL
-        )
-    """)
-    conn.commit()
 
 
 def application(environ, start_response):
@@ -93,30 +70,15 @@ def application(environ, start_response):
     topic = payload.get('topic')
     acc   = payload.get('acc')
     batt  = payload.get('batt')
-    # Store the original payload in full; DB permissions protect location data.
-    raw_json = raw_bytes.decode('utf-8', errors='replace')
-
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=10)
-        _init_db(conn)
-        conn.execute(
-            """INSERT INTO locations
-               (received_at, topic, tst, lat, lon, acc, batt, raw_json)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (int(time.time()), topic, tst, lat, lon, acc, batt, raw_json),
-        )
-        conn.commit()
-        conn.close()
-    except Exception as exc:
-        import sys
-        print(f'owntracks_loc: storage error: {exc}', file=sys.stderr)
-        start_response('500 Internal Server Error', [('Content-Type', 'text/plain')])
-        return [b'Storage error\n']
 
     received_at = int(time.time())
 
-    if _pg is not None:
+    try:
         _pg.insert_location(payload, received_at)
+    except Exception as exc:
+        print(f'owntracks_loc: storage error: {exc}', file=sys.stderr)
+        start_response('500 Internal Server Error', [('Content-Type', 'text/plain')])
+        return [b'Storage error\n']
 
     _write_note(received_at, tst, lat, lon, acc, batt, topic, payload)
 

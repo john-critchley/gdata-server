@@ -1,13 +1,13 @@
 #!/usr/bin/python3
-"""PostgreSQL mirror for OwnTracks location data.
+"""PostgreSQL store for OwnTracks location data.
 
-Called from owntracks_loc.py after successful SQLite write.
-All errors are caught and logged; nothing here can affect the caller.
+Called from owntracks_loc.py — PostgreSQL/PostGIS is the only store;
+there is no SQLite fallback. Errors propagate to the caller.
 
 Connects via local Unix socket as DB user 'owntracks' (trust auth).
 
 Notes (public store):
-  location-db/architecture — module design, dual-write, retry pattern
+  location-db/architecture — module design, retry pattern
   location-db/schema       — table DDL and column descriptions
 """
 
@@ -38,11 +38,11 @@ def insert_location(payload, received_at):
 
     payload     — the parsed JSON dict from the OwnTracks POST body
     received_at — Unix timestamp (int) when the request was received
+
+    Raises on failure — PostgreSQL is the only store, so the caller must
+    know if the write did not happen.
     """
-    try:
-        _insert(payload, received_at)
-    except Exception as exc:
-        logging.error("owntracks_pg: insert_location error: %s", exc)
+    _insert(payload, received_at)
 
 
 def _insert(payload, received_at):
@@ -97,7 +97,7 @@ def _insert(payload, received_at):
 
     conn = _get_conn()
     if conn is None:
-        return
+        raise RuntimeError("owntracks_pg: no PostgreSQL connection available")
 
     try:
         with conn.cursor() as cur:
@@ -125,42 +125,4 @@ def _insert(payload, received_at):
         except Exception:
             pass
         _conn = None
-
-
-def backfill_from_sqlite(db_path, batch_size=500):
-    """Backfill all rows from the SQLite database into PostgreSQL.
-
-    Reads raw_json from each SQLite row and calls _insert().
-    Skips rows that already exist (ON CONFLICT DO NOTHING).
-    Prints progress to stdout.
-    """
-    import sqlite3
-
-    sqlite_conn = sqlite3.connect(db_path, timeout=10)
-    rows = sqlite_conn.execute(
-        "SELECT received_at, raw_json FROM locations ORDER BY tst ASC"
-    ).fetchall()
-    sqlite_conn.close()
-
-    total = len(rows)
-    print(f"Backfilling {total} rows from SQLite into PostgreSQL...", flush=True)
-
-    inserted = skipped = errors = 0
-    for i, (received_at, raw_json) in enumerate(rows):
-        try:
-            payload = json.loads(raw_json)
-            _insert(payload, received_at)
-            inserted += 1
-        except Exception as exc:
-            errors += 1
-            logging.error("owntracks_pg: backfill row %d error: %s", i, exc)
-
-        if (i + 1) % batch_size == 0:
-            print(f"  {i+1}/{total}...", flush=True)
-
-    print(f"Done. inserted={inserted} skipped/conflict={total-inserted-errors} errors={errors}")
-
-
-if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout)
-    backfill_from_sqlite('/var/lib/owntracks/locations.db')
+        raise
