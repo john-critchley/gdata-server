@@ -22,8 +22,23 @@ def test_real_dependencies_and_tool_union():
     # Inspect the real server's registered request handlers.
     toolserver = server._make_tool_server()
     result = run(toolserver.request_handlers[ListToolsRequest](ListToolsRequest(method='tools/list')))
-    assert {'hello', 'pg_query', 'check', 'webdav', 'email_send', 'email_list',
+    assert {'version', 'pg_query', 'check', 'webdav', 'email_send', 'email_list',
             'email_read', 'email_list_folders'} <= {tool.name for tool in result.root.tools}
+    assert 'hello' not in {tool.name for tool in result.root.tools}
+
+
+def test_version_dispatch_uses_the_advertised_catalogue():
+    from mcp.types import CallToolRequest, CallToolRequestParams, ListToolsRequest
+    toolserver = server._make_tool_server()
+    advertised = run(toolserver.request_handlers[ListToolsRequest](ListToolsRequest(method='tools/list')))
+    request = CallToolRequest(method='tools/call', params=CallToolRequestParams(name='version', arguments={}))
+    response = run(toolserver.request_handlers[CallToolRequest](request))
+    assert not response.root.isError
+    details = json.loads(response.root.content[0].text)
+    assert details['server_version'] == '2.1.0'
+    assert {tool['name'] for tool in details['tools']} == {tool.name for tool in advertised.root.tools}
+    assert next(tool for tool in details['tools'] if tool['name']=='pg_query')['inputSchema']['properties']['login']['default']=='owntracks_ro'
+    assert details['source_changed_since_start'] is False
 
 
 @pytest.mark.parametrize('limit', [0, -1, 501, True, '10'])

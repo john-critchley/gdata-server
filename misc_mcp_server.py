@@ -51,6 +51,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gdata_oauth
 import misc_webdav
 from mcp_tool_plugins import discover_tools
+from misc_version import MISC_VERSION, startup_info, version_details
+
+_VERSION_INFO = startup_info(os.path.dirname(os.path.abspath(__file__)))
 
 # Import IMAP client (local copy in gdata-server)
 try:
@@ -514,14 +517,14 @@ def make_rest_app(rest_port: int = 8220, store_name: str = 'misc') -> fastapi.Fa
 
 def _make_tool_server(store_name: str = 'misc') -> Server:
     # Bump this server version whenever Misc changes; shown in MCP client setup.
-    server = Server('misc', version='2.0.0')
+    server = Server('misc', version=MISC_VERSION)
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
         tools = [
             types.Tool(
-                name='hello',
-                description='Say hello. Returns a greeting. For overview of all misc connector services, see notes key: misc-server',
+                name='version',
+                description='Report runtime identity and tool schemas. See notes misc-server/tools; overview misc-server.',
                 inputSchema={'type': 'object', 'properties': {}, 'required': []},
             ),
             types.Tool(
@@ -677,8 +680,10 @@ def _make_tool_server(store_name: str = 'misc') -> Server:
             return [types.TextContent(type='text', text=await misc_webdav.call(arguments))]
         if name == 'check':
             return [types.TextContent(type='text', text=await _run_check(arguments.get('target') or 'all'))]
-        if name == 'hello':
-            return [types.TextContent(type='text', text='hello')]
+        if name == 'version':
+            tools = [tool.model_dump(mode='json', exclude_none=True) for tool in await list_tools()]
+            details = version_details(_VERSION_INFO, tools, discover_tools())
+            return [types.TextContent(type='text', text=json.dumps(details))]
         if name == 'pg_query':
             sql = (arguments.get('sql') or '').strip()
             if not sql:

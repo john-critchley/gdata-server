@@ -107,12 +107,20 @@ def test_tools_and_dispatch(server):
     tools = server._make_tool_server('unit')
     listed = run(tools.list())
     names = {t.name for t in listed}
-    assert {'hello', 'pg_query'} <= names
+    diagnostic = 'version' if hasattr(server, 'MISC_VERSION') else 'hello'
+    assert {diagnostic, 'pg_query'} <= names
     expected = {'check', 'webdav'} if server.variant == 'head' else {
         'email_send', 'email_list', 'email_read', 'email_list_folders'}
     assert expected <= names
     assert all(t.description.startswith('[unit store] ') for t in listed)
-    assert run(tools.call('hello', {}))[0].text == 'hello'
+    if diagnostic == 'version':
+        details = json.loads(run(tools.call('version', {}))[0].text)
+        assert details['server_version'] == server.MISC_VERSION
+        assert {tool['name'] for tool in details['tools']} == names
+        assert 'hello' not in names
+        assert 'unknown tool' in run(tools.call('hello', {}))[0].text
+    else:
+        assert run(tools.call('hello', {}))[0].text == 'hello'
     assert 'unknown tool' in run(tools.call('does-not-exist', {}))[0].text
     assert 'required' in run(tools.call('pg_query', {'sql': ' '}))[0].text
 
@@ -127,7 +135,7 @@ def test_database_results(server, rows):
     conn.prepare = AsyncMock(return_value=statement)
     conn.execute = AsyncMock()
     pool = pool_with(conn)
-    if server.variant == 'head':
+    if not hasattr(server, 'PG_LOGINS'):
         server._pool = pool
     else:
         server._pools = {'owntracks_ro': pool}
@@ -176,12 +184,12 @@ def test_database_error_not_retried(server):
     conn.prepare = AsyncMock(return_value=statement)
     conn.execute = AsyncMock()
     pool = pool_with(conn)
-    if server.variant == 'head':
+    if not hasattr(server, 'PG_LOGINS'):
         server._pool = pool
     else:
         server._pools = {'owntracks_ro': pool}
     assert 'permission denied' in run(server._pg_query('SELECT 1'))
-    (conn.fetch if server.variant == 'head' else statement.fetch).assert_awaited_once()
+    (statement.fetch if hasattr(server, 'PG_LOGINS') else conn.fetch).assert_awaited_once()
     conn.execute.assert_not_awaited()
 
 
@@ -358,7 +366,7 @@ def test_startup_pool_cleanup_and_binding(server, monkeypatch):
         pool.__aenter__ = AsyncMock(return_value=pool)
         pool.__aexit__ = AsyncMock(return_value=False)
         pools.append((pool, args, kwargs))
-        if server.variant == 'head':
+        if not hasattr(server, 'PG_LOGINS'):
             async def ready():
                 return pool
             return ready()
@@ -381,7 +389,7 @@ def test_startup_pool_cleanup_and_binding(server, monkeypatch):
     assert configs[1][1]['port'] == 9011
     assert all(c[1]['host'] == '127.0.0.1' for c in configs)
     assert fake_uvicorn.serve.await_count == 2
-    if server.variant == 'head':
+    if not hasattr(server, 'PG_LOGINS'):
         assert len(pools) == 1
         pools[0][0].close.assert_awaited_once()
     else:

@@ -34,6 +34,7 @@ class PluginTool:
     input_schema: dict
     handler: object
     module_path: str
+    source_sha256: str | None = None
 
     async def invoke(self, arguments):
         try:
@@ -140,6 +141,7 @@ def discover_tools(search_paths=None):
                     input_schema=metadata['inputSchema'],
                     handler=handler,
                     module_path=path,
+                    source_sha256=hashlib.sha256(source.encode('utf-8')).hexdigest(),
                 )
                 module_tools.append(plugin)
                 tools[name] = plugin
