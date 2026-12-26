@@ -257,6 +257,11 @@ class _TokenStore:
             approved.append(redirect_uri)
             self._save()
 
+    def forget_all(self):
+        """Disconnect every application and clear the TOTP history."""
+        self._data = {"codes": {}, "tokens": {}, "clients": {}}
+        self._save()
+
     def totp_state(self) -> dict:
         return dict(self._data.get("totp", {}))
 
@@ -565,13 +570,54 @@ def _enrol_page(error: str = "", status_code: int = 200) -> HTMLResponse:
     return _page("Set up the code", body, status_code)
 
 
-# Both enrolment routes sit under /oauth/authorize so that the web server's
+def _new_totp_key():
+    path = Path(TOTP_SECRET_FILE)
+    tmp = path.with_name(path.name + ".new")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(base64.b32encode(os.urandom(20)).decode() + "\n")
+    tmp.replace(path)
+
+
+def _reset_page(error: str = "", status_code: int = 200) -> HTMLResponse:
+    """Shown once enrolled.  Never includes the key."""
+    body = (
+        (f'<p class="err">{html.escape(error)}</p>' if error else "")
+        + '<p>The code is already set up.</p>'
+        + '<p>Resetting makes a new key and disconnects every application. '
+        + 'Enter your current code to do it.</p>'
+        + f'<form method="post" action="enrol/reset">{_CODE_BOX}'
+        + '<button type="submit">Reset key</button></form>'
+    )
+    return _page("Reset the code", body, status_code)
+
+
+# The enrolment routes sit under /oauth/authorize so that the web server's
 # authentication of that path covers them.
 @router.get("/oauth/authorize/enrol", response_class=HTMLResponse)
 async def enrol_get():
-    if not TOTP_SECRET_FILE or _enrolled_marker().exists():
+    if not TOTP_SECRET_FILE:
         raise HTTPException(404)
+    if _enrolled_marker().exists():
+        return _reset_page()
     return _enrol_page()
+
+
+# The current code is needed as well as the web server's password: otherwise the
+# password alone could replace the key, and the code would protect nothing.  With
+# the authenticator lost, delete the key file on the server instead.
+@router.post("/oauth/authorize/enrol/reset", response_class=HTMLResponse)
+async def enrol_reset(totp: str = Form("")):
+    if not TOTP_SECRET_FILE or not _enrolled_marker().exists():
+        raise HTTPException(404)
+    error = _check_totp(totp)
+    if error:
+        return _reset_page(error, 401)
+    _new_totp_key()
+    _get_store().forget_all()
+    _enrolled_marker().unlink()
+    return RedirectResponse("../enrol", status_code=303)
 
 
 @router.post("/oauth/authorize/enrol", response_class=HTMLResponse)

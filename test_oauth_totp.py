@@ -116,16 +116,37 @@ def test_enrolment_closes_after_confirmation(client):
     assert SECRET[:4] in client.get("/oauth/authorize/enrol").text
     assert client.post("/oauth/authorize/enrol", data={"totp": "000000"}).status_code == 401
     assert client.post("/oauth/authorize/enrol", data={"totp": code_now()}).status_code == 200
-    assert client.get("/oauth/authorize/enrol").status_code == 404
+    assert not shows_key(client)
     assert client.post("/oauth/authorize/enrol", data={"totp": code_now(1)}).status_code == 404
 
 
 def test_approval_closes_enrolment(client):
     cid = register(client).json()["client_id"]
     client.post("/oauth/authorize", data=params(cid, totp="000000"))
-    assert client.get("/oauth/authorize/enrol").status_code == 200
+    assert shows_key(client)
     assert client.post("/oauth/authorize", data=params(cid, totp=code_now())).status_code == 303
-    assert client.get("/oauth/authorize/enrol").status_code == 404
+    assert not shows_key(client)
+
+
+def test_reset_needs_current_code(client):
+    reset = "/oauth/authorize/enrol/reset"
+    assert client.post(reset, data={"totp": code_now()}).status_code == 404  # not enrolled
+    cid = register(client).json()["client_id"]
+    client.post("/oauth/authorize", data=params(cid, totp=code_now()))
+    token = oauth.issue_token()
+    for bad in ("", "000000", code_now()):  # the last one is already used
+        assert client.post(reset, data={"totp": bad}).status_code == 401
+    assert oauth._totp_secret() == SECRET and oauth.validate_token(token)
+    r = client.post(reset, data={"totp": code_now(1)})
+    assert r.status_code == 303 and r.headers["location"] == "../enrol"
+    assert oauth._totp_secret() != SECRET and not oauth.validate_token(token)
+    assert oauth._get_store().get_client(cid) is None
+    assert "Add to your authenticator" in client.get("/oauth/authorize/enrol").text
+
+
+def shows_key(client):
+    text = client.get("/oauth/authorize/enrol").text
+    return "otpauth" in text and SECRET[:4] in text
 
 
 def test_off_unless_configured(client, monkeypatch):
