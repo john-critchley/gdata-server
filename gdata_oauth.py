@@ -18,6 +18,7 @@ Generate a password hash:
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import secrets
@@ -25,6 +26,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -49,6 +51,16 @@ TOKEN_FILE    = os.environ.get("OAUTH_TOKEN_FILE",
 CODE_TTL  = 300           # 5 min
 TOKEN_TTL = 30 * 86400    # 30 days
 
+# Strict mode, switched on by naming a TOTP key file.  Authorising a client then
+# needs a 6-digit code entered on a page showing where access will be sent, and
+# only registered clients are known.  Unset: behaviour is as before.
+TOTP_SECRET_FILE = os.environ.get("OAUTH_TOTP_SECRET_FILE", "")
+
+TOTP_STEP        = 30
+TOTP_MAX_FAILS   = 5
+TOTP_LOCK_TIME   = 900    # 15 min
+MAX_CLIENTS      = 200
+
 
 def startup_check():
     missing = [v for v in ("OAUTH_CLIENT_SECRET", "OAUTH_PASSWORD")
@@ -56,6 +68,13 @@ def startup_check():
     if missing:
         sys.exit(f"FATAL: OAuth env vars not set: {', '.join(missing)}\n"
                  f"Source ~/.oauth_env before starting the server.")
+    if TOTP_SECRET_FILE:
+        try:
+            usable = len(_totp_key()) >= 16
+        except (OSError, ValueError):
+            usable = False
+        if not usable:
+            sys.exit("FATAL: OAUTH_TOTP_SECRET_FILE is unreadable or not a base32 key")
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +111,62 @@ def _check_password(password: str) -> bool:
     if PASSWORD_HASH2 and _verify_hash(password, PASSWORD_HASH2):
         return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# TOTP  (RFC 6238: SHA-1, 6 digits, 30 s)
+# ---------------------------------------------------------------------------
+
+def _totp_secret() -> str:
+    return "".join(Path(TOTP_SECRET_FILE).read_text().split()).upper()
+
+
+def _totp_key() -> bytes:
+    secret = _totp_secret()
+    return base64.b32decode(secret + "=" * (-len(secret) % 8))
+
+
+def totp_at(key: bytes, step: int) -> str:
+    mac = hmac.new(key, step.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = mac[-1] & 0x0F
+    value = int.from_bytes(mac[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+
+def _check_totp(entered: str) -> str:
+    """Return "" if the code is good (and use it up), else why not."""
+    store = _get_store()
+    state = store.totp_state()
+    now = time.time()
+    if state.get("locked_until", 0) > now:
+        return "Too many wrong codes. Try again in 15 minutes."
+    entered = "".join(entered.split())
+    key = _totp_key()
+    current = int(now // TOTP_STEP)
+    for step in (current - 1, current, current + 1):
+        if step > state.get("last_step", 0) and hmac.compare_digest(
+                totp_at(key, step).encode(), entered.encode()):
+            store.save_totp_state({"last_step": step})
+            return ""
+    state["failures"] = state.get("failures", 0) + 1
+    if state["failures"] >= TOTP_MAX_FAILS:
+        state.update(failures=0, locked_until=now + TOTP_LOCK_TIME)
+    store.save_totp_state(state)
+    return "Wrong or already used code."
+
+
+def _redirect_ok(uri: str) -> bool:
+    """A well-formed https address (or http on this machine).  Any host."""
+    if not (uri.isascii() and uri.isprintable()) or " " in uri or "\\" in uri:
+        return False
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    if parts.fragment or "@" in parts.netloc or not parts.hostname:
+        return False
+    return parts.scheme == "https" or (
+        parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1"))
 
 
 # ---------------------------------------------------------------------------
@@ -158,12 +233,35 @@ class _TokenStore:
         self._data["tokens"][token] = {"exp": time.time() + (ttl or TOKEN_TTL)}
         self._save()
 
-    def save_client(self, client_id: str, client_secret: str, auth_method: str):
-        self._data.setdefault("clients", {})[client_id] = {
+    def save_client(self, client_id: str, client_secret: str, auth_method: str,
+                    redirect_uris: Optional[list] = None):
+        entry = {
             "client_secret": client_secret,
             "token_endpoint_auth_method": auth_method,
             "issued_at": int(time.time()),
         }
+        if redirect_uris:
+            entry["redirect_uris"] = redirect_uris
+        self._data.setdefault("clients", {})[client_id] = entry
+        self._save()
+
+    def client_count(self) -> int:
+        return len(self._data.get("clients", {}))
+
+    def approved_before(self, redirect_uri: str) -> bool:
+        return redirect_uri in self._data.get("approved", [])
+
+    def remember_approval(self, redirect_uri: str):
+        approved = self._data.setdefault("approved", [])
+        if redirect_uri not in approved:
+            approved.append(redirect_uri)
+            self._save()
+
+    def totp_state(self) -> dict:
+        return dict(self._data.get("totp", {}))
+
+    def save_totp_state(self, state: dict):
+        self._data["totp"] = state
         self._save()
 
     def get_client(self, client_id: str) -> Optional[dict]:
@@ -326,10 +424,11 @@ async def oauth_metadata():
 
 
 def _client_known(client_id: str) -> bool:
-    # Accept: hardcoded CLIENT_ID, registered clients, or any codex-* (ChatGPT)
-    return (client_id == CLIENT_ID or 
+    # Accept: hardcoded CLIENT_ID, registered clients, or (not in strict mode)
+    # any codex-* (ChatGPT)
+    return (client_id == CLIENT_ID or
             _get_store().get_client(client_id) is not None or
-            client_id.startswith("codex-"))
+            (not TOTP_SECRET_FILE and client_id.startswith("codex-")))
 
 
 def _client_auth_ok(client_id: str, client_secret: Optional[str]) -> bool:
@@ -339,7 +438,7 @@ def _client_auth_ok(client_id: str, client_secret: Optional[str]) -> bool:
     client = _get_store().get_client(client_id)
     if not client:
         # If not registered, assume codex-* clients use "none" (no secret required)
-        return client_id.startswith("codex-")
+        return not TOTP_SECRET_FILE and client_id.startswith("codex-")
     method = client.get("token_endpoint_auth_method", "client_secret_post")
     if method == "none":
         return True
@@ -358,9 +457,14 @@ async def register_client(request: Request):
     auth_method = body.get("token_endpoint_auth_method", "client_secret_post")
     if auth_method not in ("client_secret_post", "none"):
         auth_method = "client_secret_post"
+    if TOTP_SECRET_FILE:
+        if not redirect_uris or not all(map(_redirect_ok, redirect_uris)):
+            raise HTTPException(400, "redirect_uri not allowed")
+        if _get_store().client_count() >= MAX_CLIENTS:
+            raise HTTPException(429, "too many registered clients")
     client_id = "codex-" + secrets.token_urlsafe(18)
     client_secret = "" if auth_method == "none" else secrets.token_urlsafe(32)
-    _get_store().save_client(client_id, client_secret, auth_method)
+    _get_store().save_client(client_id, client_secret, auth_method, redirect_uris)
     response = {
         "client_id": client_id,
         "client_id_issued_at": int(time.time()),
@@ -373,6 +477,112 @@ async def register_client(request: Request):
         response["client_secret"] = client_secret
         response["client_secret_expires_at"] = 0
     return response
+
+
+_PAGE = """\
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  <style>
+    body {{ font-family: sans-serif; max-width: 360px; margin: 3em auto; padding: 1em; }}
+    input[type=text] {{ width: 100%; box-sizing: border-box; padding: .5em; font-size: 1.4em; }}
+    button {{ width: 100%; margin-top: 1em; padding: .7em; font-size: 1em; }}
+    code {{ word-break: break-all; }}
+    .err {{ color: #c00; }}
+  </style>
+</head>
+<body>
+<h2>{title}</h2>
+{body}
+</body>
+</html>"""
+
+_CODE_BOX = ('<input type="text" name="totp" inputmode="numeric" autocomplete="one-time-code" '
+             'pattern="[0-9 ]*" maxlength="7" placeholder="6-digit code" required autofocus>')
+
+
+def _page(title: str, body: str, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        _PAGE.format(title=html.escape(title), body=body),
+        status_code=status_code,
+        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                 "Content-Security-Policy": "frame-ancestors 'none'",
+                 "Referrer-Policy": "no-referrer"},
+    )
+
+
+def _check_request(client_id, redirect_uri, code_challenge, code_challenge_method):
+    """Strict-mode checks, made both when showing and when accepting the form."""
+    if not _client_known(client_id):
+        raise HTTPException(400, "unknown client_id")
+    if not _redirect_ok(redirect_uri):
+        raise HTTPException(400, "redirect_uri not allowed")
+    registered = (_get_store().get_client(client_id) or {}).get("redirect_uris")
+    if registered and redirect_uri not in registered:
+        raise HTTPException(400, "redirect_uri not registered for this client")
+    if code_challenge_method != "S256" or not code_challenge:
+        raise HTTPException(400, "S256 code_challenge required")
+
+
+def _approve_page(params: dict, error: str = "", status_code: int = 200) -> HTMLResponse:
+    hidden = "".join(
+        f'<input type="hidden" name="{name}" value="{html.escape(value)}">'
+        for name, value in params.items())
+    body = (
+        (f'<p class="err">{html.escape(error)}</p>' if error else "")
+        + f'<p>An application is asking for access to <b>{html.escape(_STORE_LABEL)}</b>.</p>'
+        + f'<p>Access will be sent to:</p><p style="font-size:1.6em"><b>'
+        + f'{html.escape(urlsplit(params["redirect_uri"]).netloc)}</b></p>'
+        + f'<p><code>{html.escape(params["redirect_uri"])}</code></p>'
+        + ('<p>You have approved this address before.</p>'
+           if _get_store().approved_before(params["redirect_uri"])
+           else '<p class="err"><b>New address: not approved before.</b></p>')
+        + '<p>Only continue if you have just connected it yourself.</p>'
+        + f'<form method="post">{hidden}{_CODE_BOX}<button type="submit">Allow access</button></form>'
+    )
+    return _page("Authorise access", body, status_code)
+
+
+def _enrolled_marker() -> Path:
+    return Path(TOTP_SECRET_FILE + ".enrolled")
+
+
+def _enrol_page(error: str = "", status_code: int = 200) -> HTMLResponse:
+    secret = _totp_secret()
+    account = quote(f"{_STORE_LABEL} ({ISSUER.split('//')[-1].split('/')[0]})")
+    uri = f"otpauth://totp/{account}?" + urlencode({"secret": secret, "issuer": "Critchley"})
+    grouped = " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
+    body = (
+        (f'<p class="err">{html.escape(error)}</p>' if error else "")
+        + f'<p><a href="{html.escape(uri)}">Add to your authenticator</a></p>'
+        + f'<p>or type this key into it (time based):<br><code>{grouped}</code></p>'
+        + '<p>Then enter the code it shows. This page closes for good once a code is accepted.</p>'
+        + f'<form method="post">{_CODE_BOX}<button type="submit">Confirm</button></form>'
+    )
+    return _page("Set up the code", body, status_code)
+
+
+# Both enrolment routes sit under /oauth/authorize so that the web server's
+# authentication of that path covers them.
+@router.get("/oauth/authorize/enrol", response_class=HTMLResponse)
+async def enrol_get():
+    if not TOTP_SECRET_FILE or _enrolled_marker().exists():
+        raise HTTPException(404)
+    return _enrol_page()
+
+
+@router.post("/oauth/authorize/enrol", response_class=HTMLResponse)
+async def enrol_post(totp: str = Form("")):
+    if not TOTP_SECRET_FILE or _enrolled_marker().exists():
+        raise HTTPException(404)
+    error = _check_totp(totp)
+    if error:
+        return _enrol_page(error, 401)
+    _enrolled_marker().touch(mode=0o600)
+    return _page("Done", "<p>The code is set up. Go back to the application and connect.</p>")
 
 
 @router.get("/oauth/authorize", response_class=HTMLResponse)
@@ -392,6 +602,14 @@ async def authorize_get(
         raise HTTPException(400, "only S256 code_challenge_method supported")
     if not code_challenge:
         raise HTTPException(400, "code_challenge required")
+
+    if TOTP_SECRET_FILE:
+        _check_request(client_id, redirect_uri, code_challenge, code_challenge_method)
+        return _approve_page({
+            "client_id": client_id, "redirect_uri": redirect_uri, "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": code_challenge_method,
+        })
 
     # Apache protects this endpoint with the WebDAV Basic Auth credentials.
     # Once that succeeds, issue the normal short-lived, one-use PKCE code
@@ -413,8 +631,25 @@ async def authorize_post(
     state:                 str = Form(""),
     code_challenge:        str = Form(""),
     code_challenge_method: str = Form("S256"),
-    password:              str = Form(...),
+    password:              str = Form(""),
+    totp:                  str = Form(""),
 ):
+    if TOTP_SECRET_FILE:
+        _check_request(client_id, redirect_uri, code_challenge, code_challenge_method)
+        error = _check_totp(totp)
+        if error:
+            return _approve_page({
+                "client_id": client_id, "redirect_uri": redirect_uri, "state": state,
+                "code_challenge": code_challenge,
+                "code_challenge_method": code_challenge_method,
+            }, error, 401)
+        _get_store().remember_approval(redirect_uri)
+        code = secrets.token_urlsafe(32)
+        _get_store().save_code(code, client_id, redirect_uri,
+                               code_challenge, code_challenge_method)
+        sep = "&" if "?" in redirect_uri else "?"
+        query = urlencode({"code": code, "state": state})
+        return RedirectResponse(f"{redirect_uri}{sep}{query}", status_code=303)
     if not _client_known(client_id):
         raise HTTPException(400, "unknown client_id")
     if not _check_password(password):

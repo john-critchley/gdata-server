@@ -35,7 +35,7 @@ def test_version_dispatch_uses_the_advertised_catalogue():
     response = run(toolserver.request_handlers[CallToolRequest](request))
     assert not response.root.isError
     details = json.loads(response.root.content[0].text)
-    assert details['server_version'] == '2.2.0'
+    assert details['server_version'] == '2.3.0'
     assert {tool['name'] for tool in details['tools']} == {tool.name for tool in advertised.root.tools}
     assert next(tool for tool in details['tools'] if tool['name']=='pg_query')['inputSchema']['properties']['login']['default']=='owntracks_ro'
     assert details['source_changed_since_start'] is False
