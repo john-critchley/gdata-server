@@ -35,7 +35,7 @@ def test_version_dispatch_uses_the_advertised_catalogue():
     response = run(toolserver.request_handlers[CallToolRequest](request))
     assert not response.root.isError
     details = json.loads(response.root.content[0].text)
-    assert details['server_version'] == '2.1.0'
+    assert details['server_version'] == '2.2.0'
     assert {tool['name'] for tool in details['tools']} == {tool.name for tool in advertised.root.tools}
     assert next(tool for tool in details['tools'] if tool['name']=='pg_query')['inputSchema']['properties']['login']['default']=='owntracks_ro'
     assert details['source_changed_since_start'] is False
@@ -158,3 +158,16 @@ def test_stable_mail_uid(monkeypatch):
     assert json.loads(run(server._email_list()))['emails'][0]['uid'] == '42'
     assert json.loads(run(server._email_read(uid='42')))['body'].strip() == 'Hello'
     client.connection.uid.assert_called_once_with('FETCH', '42', '(FLAGS BODY.PEEK[])')
+
+
+def test_stripped_down_catalogue(monkeypatch):
+    from mcp.types import CallToolRequest, CallToolRequestParams, ListToolsRequest
+    monkeypatch.setenv('MISC_BUILTINS', 'version')
+    monkeypatch.setenv('MISC_PLUGINS', 'jex_tools.py')
+    toolserver = server._make_tool_server()
+    listed = run(toolserver.request_handlers[ListToolsRequest](ListToolsRequest(method='tools/list')))
+    assert {tool.name for tool in listed.root.tools} == {'version', 'jex_submit', 'jex_mail_list', 'jex_mail_read'}
+    for name in ('pg_query', 'webdav', 'email_send', 'check'):
+        request = CallToolRequest(method='tools/call', params=CallToolRequestParams(name=name, arguments={}))
+        response = run(toolserver.request_handlers[CallToolRequest](request))
+        assert response.root.content[0].text == f'unknown tool: {name}'

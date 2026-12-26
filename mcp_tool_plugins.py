@@ -80,7 +80,7 @@ def _search_paths():
     return unique_paths
 
 
-def discover_tools(search_paths=None):
+def discover_tools(search_paths=None, allowed_files=None):
     """Load decorated Python modules, retaining the last good version on errors."""
     tools = {}
     server_directory = os.path.dirname(os.path.abspath(__file__))
@@ -92,6 +92,8 @@ def discover_tools(search_paths=None):
             if not filename.endswith('.py') or filename.startswith('_'):
                 continue
             if filename.startswith('test_'):
+                continue
+            if allowed_files is not None and filename not in allowed_files:
                 continue
             if os.path.abspath(directory) == server_directory and not filename.endswith('_tools.py'):
                 continue

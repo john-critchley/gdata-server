@@ -12,10 +12,10 @@ import subprocess
 import tokenize
 
 logger = logging.getLogger(__name__)
-MISC_VERSION = '2.1.0'
+MISC_VERSION = '2.2.0'
 SOURCE_FILES = ('misc_mcp_server.py', 'misc_version.py', 'mcp_tool_plugins.py',
                 'gdata_oauth.py', 'misc_webdav.py', 'imap_client.py',
-                'outlook_mail_tools.py', 'outlook_imap.py')
+                'outlook_mail_tools.py', 'outlook_imap.py', 'jex_tools.py')
 
 
 def file_hash(path):

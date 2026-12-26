@@ -35,7 +35,10 @@ from email.utils import formatdate, make_msgid
 from email.parser import BytesParser
 from email import policy
 
-import asyncpg
+try:
+    import asyncpg
+except ImportError:  # only needed when pg_query or check is enabled
+    asyncpg = None
 import fastapi
 import uvicorn
 import mcp.types as types
@@ -72,7 +75,7 @@ logger = logging.getLogger(__name__)
 PG_LOGINS = ('owntracks_ro', 'owntracks_rw', 'owntracks_adm')
 
 # Separate connections keep each request under its selected database identity.
-_pools: dict[str, asyncpg.Pool] = {}
+_pools: dict = {}
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -82,6 +85,28 @@ def _env_bool(name: str, default: bool) -> bool:
     if val in ('0', 'false', 'no'):
         return False
     return default
+
+
+def _name_set(variable: str):
+    """Comma-separated allow-list from the environment; None means no restriction."""
+    raw = os.getenv(variable)
+    if raw is None:
+        return None
+    return {name.strip() for name in raw.split(',') if name.strip()}
+
+
+def _plugins():
+    """Discovered plugin tools, limited to MISC_PLUGINS (module file names) if set."""
+    allowed = _name_set('MISC_PLUGINS')
+    if allowed is None:
+        return discover_tools()
+    return discover_tools(allowed_files=allowed)
+
+
+def _enabled(name: str) -> bool:
+    """True if the built-in tool is allowed by MISC_BUILTINS (default: all)."""
+    allowed = _name_set('MISC_BUILTINS')
+    return allowed is None or name == 'version' or name in allowed
 
 
 def _serialise_value(v):
@@ -95,7 +120,7 @@ def _serialise_value(v):
     return v
 
 
-def _row_to_dict(record: asyncpg.Record) -> dict:
+def _row_to_dict(record) -> dict:
     return {k: _serialise_value(v) for k, v in dict(record).items()}
 
 
@@ -659,8 +684,9 @@ def _make_tool_server(store_name: str = 'misc') -> Server:
                 },
             ))
         tools.append(types.Tool(name='webdav', description='Read/write WebDAV files. See notes misc-server/webdav.', inputSchema=misc_webdav.TOOL_SCHEMA))
+        tools = [tool for tool in tools if _enabled(tool.name)]
         plugin_names = {tool.name for tool in tools}
-        for plugin in discover_tools():
+        for plugin in _plugins():
             if plugin.name in plugin_names:
                 logger.warning('Skipping plugin tool that conflicts with built-in: %s', plugin.name)
                 continue
@@ -676,13 +702,16 @@ def _make_tool_server(store_name: str = 'misc') -> Server:
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+        plugin = next((p for p in _plugins() if p.name == name), None)
+        if plugin is None and not _enabled(name):
+            return [types.TextContent(type='text', text=f'unknown tool: {name}')]
         if name == 'webdav':
             return [types.TextContent(type='text', text=await misc_webdav.call(arguments))]
         if name == 'check':
             return [types.TextContent(type='text', text=await _run_check(arguments.get('target') or 'all'))]
         if name == 'version':
             tools = [tool.model_dump(mode='json', exclude_none=True) for tool in await list_tools()]
-            details = version_details(_VERSION_INFO, tools, discover_tools())
+            details = version_details(_VERSION_INFO, tools, _plugins())
             return [types.TextContent(type='text', text=json.dumps(details))]
         if name == 'pg_query':
             sql = (arguments.get('sql') or '').strip()
@@ -716,10 +745,9 @@ def _make_tool_server(store_name: str = 'misc') -> Server:
         if name == 'email_list_folders':
             result = await _email_list_folders()
             return [types.TextContent(type='text', text=result)]
-        for plugin in discover_tools():
-            if plugin.name == name:
-                result = await plugin.invoke(arguments)
-                return [types.TextContent(type='text', text=result)]
+        if plugin is not None:
+            result = await plugin.invoke(arguments)
+            return [types.TextContent(type='text', text=result)]
         return [types.TextContent(type='text', text=f'unknown tool: {name}')]
 
     return server
@@ -787,7 +815,7 @@ async def main():
 
     logger.info('Connecting to PostgreSQL pools...')
     async with contextlib.AsyncExitStack() as pool_stack:
-        for login in PG_LOGINS:
+        for login in PG_LOGINS if _enabled('pg_query') or _enabled('check') else ():
             try:
                 _pools[login] = await pool_stack.enter_async_context(asyncpg.create_pool(
                     database='owntracks',
