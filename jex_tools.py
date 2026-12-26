@@ -36,15 +36,24 @@ def _jex_submit_sync(host, user, script, files, dry_run, entry):
         cmd = [JEX_BIN, 'submit', host]
         if user:
             cmd += ['--user', user]
-        if entry:
+        if entry and entry in (files or {}):
             cmd += ['--entry', entry]
         if dry_run:
             cmd += ['--dry-run']
-        cmd += ['-'] + extra_paths
+        # The script goes to jex as a real file: older jex (kelp) does not read
+        # '-' as stdin and would submit whatever file of that name is in cwd.
+        name = entry if entry and entry not in (files or {}) else 'stdin.sh'
+        if not re.match(r'\A[A-Za-z0-9_][A-Za-z0-9_.-]*\Z', name) or name in (files or {}):
+            return {'status': 'error', 'error': f'invalid entry name: {name}'}
+        script_path = os.path.join(tmpdir, name)
+        with open(script_path, 'w') as fh:
+            fh.write(script if script.startswith('#!') else '#!/bin/sh\n' + script)
+        os.chmod(script_path, 0o755)
+        cmd += [script_path] + extra_paths
 
         try:
             proc = subprocess.run(
-                cmd, input=script, capture_output=True, text=True,
+                cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 timeout=_SUBMIT_TIMEOUT,
             )
         except subprocess.TimeoutExpired as exc:
