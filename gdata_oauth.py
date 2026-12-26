@@ -644,6 +644,9 @@ async def authorize_post(
                 "code_challenge_method": code_challenge_method,
             }, error, 401)
         _get_store().remember_approval(redirect_uri)
+        # An accepted code proves the key is in an authenticator, so there is
+        # no reason to go on showing it.
+        _enrolled_marker().touch(mode=0o600)
         code = secrets.token_urlsafe(32)
         _get_store().save_code(code, client_id, redirect_uri,
                                code_challenge, code_challenge_method)

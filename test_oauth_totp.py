@@ -120,6 +120,14 @@ def test_enrolment_closes_after_confirmation(client):
     assert client.post("/oauth/authorize/enrol", data={"totp": code_now(1)}).status_code == 404
 
 
+def test_approval_closes_enrolment(client):
+    cid = register(client).json()["client_id"]
+    client.post("/oauth/authorize", data=params(cid, totp="000000"))
+    assert client.get("/oauth/authorize/enrol").status_code == 200
+    assert client.post("/oauth/authorize", data=params(cid, totp=code_now())).status_code == 303
+    assert client.get("/oauth/authorize/enrol").status_code == 404
+
+
 def test_off_unless_configured(client, monkeypatch):
     monkeypatch.setattr(oauth, "TOTP_SECRET_FILE", "")
     r = client.get("/oauth/authorize", params=params("codex-anything", "https://example.net/cb"))
